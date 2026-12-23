@@ -69,7 +69,9 @@ impl GdiBackend {
 #[cfg(windows)]
 impl Backend for GdiBackend {
     fn capture(&self) -> Option<Frame> {
-        capture_gdi()
+        // SAFETY: the capture path is isolated to this backend and all Win32
+        // handles/DOs are created and released within it.
+        unsafe { capture_gdi() }
     }
 
     fn click_client(&self, hwnd: usize, x: i32, y: i32) -> bool {
@@ -168,7 +170,7 @@ unsafe fn capture_gdi() -> Option<Frame> {
 
 #[cfg(windows)]
 unsafe fn click_gdi(hwnd: usize, x: i32, y: i32) -> bool {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     };
