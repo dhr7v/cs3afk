@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>cs2afk2</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px;
+    font: 15px/1.4 system-ui, -apple-system, sans-serif;
+    background: #020617; color: #e2e8f0;
+  }
+  h1 { font-size: 18px; margin: 8px 0 12px; }
+  h1 .dot { color: #22d3ee; }
+  .card {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 12px;
+    padding: 14px; margin: 12px 0;
+  }
+  input, button {
+    font: inherit; width: 100%; padding: 12px; margin: 6px 0; border-radius: 8px;
+    border: 1px solid #334155; background: #0b1220; color: #e2e8f0;
+  }
+  button { background: #0e7490; border-color: #22d3ee; font-weight: 600; }
+  button.accept {
+    background: #166534; border-color: #34d399; font-size: 20px;
+    padding: 20px; letter-spacing: 0.5px;
+  }
+  button:disabled { opacity: 0.4; }
+  #alertBanner {
+    border: 2px solid #fbbf24; background: rgba(251, 191, 36, 0.08);
+  }
+  #alertText { font-size: 18px; font-weight: 700; color: #fbbf24; margin-bottom: 8px; }
+  #log { font-size: 12px; color: #94a3b8; }
+  #log div { padding: 2px 0; border-bottom: 1px solid #0f172a; }
+  .muted { color: #94a3b8; font-size: 13px; }
+  .hidden { display: none !important; }
+  .ok { color: #34d399; }
+  .err { color: #fb7185; }
+</style>
+</head>
+<body>
+
+<div id="enroll" class="hidden">
+  <h1>cs2afk<span class="dot">2</span></h1>
+  <div class="card">
+    <p class="muted">Enter the pairing code shown on the PC screen.</p>
+    <input id="code" placeholder="Pairing code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false">
+    <input id="name" placeholder="Device name (optional)" maxlength="40">
+    <button id="enrollBtn">Enroll</button>
+    <div id="enrollMsg" class="muted"></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <h1>cs2afk<span class="dot">2</span> <span id="ver" class="muted"></span></h1>
+  <div id="status" class="card muted">connecting…</div>
+
+  <div id="alertBanner" class="card hidden">
+    <div id="alertText">Match accept available</div>
+    <button id="acceptBtn" class="accept">ACCEPT MATCH</button>
+  </div>
+
+  <div class="card">
+    <div id="log"></div>
+  </div>
+
+  <button id="disarm" class="muted" id="disarmBtn">Disconnect this device</button>
+</div>
+
+<script>
+const TOKEN_KEY = 'cs2afk2_token';
+let token = localStorage.getItem(TOKEN_KEY) || '';
+let currentEventId = null;
+let audioCtx = null;
+let es = null;
+let reconnectTimer = null;
+
+const $ = (id) => document.getElementById(id);
+
+function armAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function beep() {
+  armAudio();
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  [0, 0.18, 0.36].forEach((off, i) => {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine';
+    o.frequency.value = i === 2 ? 1200 : 880;
+    g.gain.setValueAtTime(0.0001, t + off);
+    g.gain.exponentialRampToValueAtTime(0.25, t + off + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + off + 0.14);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t + off);
+    o.stop(t + off + 0.2);
+  });
+}
+
+function vibrate() {
+  if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+}
+
+function log(msg, cls) {
+  const el = $('log');
+  const d = document.createElement('div');
+  d.textContent = new Date().toLocaleTimeString() + '  ' + msg;
+  if (cls) d.className = cls;
+  el.prepend(d);
+  while (el.children.length > 30) el.removeChild(el.lastChild);
+}
+
+function showEnroll() {
+  $('enroll').classList.remove('hidden');
+  $('app').classList.add('hidden');
+  const m = location.hash.match(/^#([A-Z0-9]{8})$/);
+  if (m) $('code').value = m[1];
+}
+
+function showApp() {
+  $('enroll').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  loadStatus();
+  connectEvents();
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
+}
+
+function showBanner(text) {
+  $('alertText').textContent = text;
+  $('alertBanner').classList.remove('hidden');
+  $('acceptBtn').disabled = !currentEventId;
+}
+
+function hideBanner() {
+  $('alertBanner').classList.add('hidden');
+  currentEventId = null;
+}
+
+async function loadStatus() {
+  try {
+    const r = await fetch('/api/status', { headers: authHeaders() });
+    if (!r.ok) throw new Error('status ' + r.status);
+    const j = await r.json();
+    $('ver').textContent = 'v' + j.version;
+    $('status').textContent =
+      'fingerprint: ' + j.fingerprint.slice(0, 16) + '…  devices: ' + j.devices +
+      (j.alert ? '  ·  active alert' : '');
+  } catch (e) {
+    $('status').textContent = 'status unavailable: ' + e.message;
+  }
+}
+
+const authHeaders = () => ({ 'Authorization': 'Bearer ' + token });
+
+async function enroll() {
+  $('enrollMsg').className = 'muted';
+  $('enrollMsg').textContent = 'Enrolling…';
+  const code = $('code').value.trim();
+  const name = $('name').value.trim();
+  if (!code) { $('enrollMsg').textContent = 'Enter the pairing code.'; $('enrollMsg').className = 'err'; return; }
+  try {
+    const r = await fetch('/api/enroll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, name }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'enroll failed');
+    token = j.token;
+    localStorage.setItem(TOKEN_KEY, token);
+    history.replaceState(null, '', location.pathname);
+    $('enrollMsg').textContent = 'Enrolled.';
+    showApp();
+  } catch (e) {
+    $('enrollMsg').textContent = 'Enroll failed: ' + e.message;
+    $('enrollMsg').className = 'err';
+  }
+}
+
+async function fetchTicket() {
+  const r = await fetch('/api/session', { headers: authHeaders() });
+  if (r.status === 401) throw new Error('unauthorized');
+  const j = await r.json();
+  return j.ticket;
+}
+
+function connectEvents() {
+  if (es) { try { es.close(); } catch (e) {} es = null; }
+  fetchTicket().then((ticket) => {
+    es = new EventSource('/api/events?t=' + encodeURIComponent(ticket));
+    es.addEventListener('alert', (e) => {
+      const j = JSON.parse(e.data);
+      currentEventId = j.event_id;
+      showBanner('Match accept available');
+      beep(); vibrate();
+      log('alert fired — tap ACCEPT MATCH', 'ok');
+      document.title = '🔔 CS2 accept';
+    });
+    es.addEventListener('accepted', (e) => {
+      const j = JSON.parse(e.data);
+      hideBanner();
+      document.title = 'cs2afk2';
+      log('match accepted by ' + j.device, 'ok');
+    });
+    es.addEventListener('click_failed', (e) => {
+      const j = JSON.parse(e.data);
+      hideBanner();
+      log('click failed: ' + j.reason, 'err');
+      document.title = 'cs2afk2';
+    });
+    es.addEventListener('expired', () => {
+      hideBanner();
+      log('alert expired', 'err');
+      document.title = 'cs2afk2';
+    });
+    es.addEventListener('acked', (e) => {
+      const j = JSON.parse(e.data);
+      hideBanner();
+      log('alert acked by ' + (j.device || 'phone'));
+    });
+    es.onerror = () => {
+      es.close(); es = null;
+      document.title = 'cs2afk2 (offline)';
+      reconnectTimer = setTimeout(connectEvents, 3000);
+    };
+  }).catch((e) => {
+    log('event stream error: ' + e.message, 'err');
+    setTimeout(connectEvents, 3000);
+  });
+}
+
+async function accept() {
+  if (!currentEventId) return;
+  $('acceptBtn').disabled = true;
+  try {
+    const r = await fetch('/api/accept', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_id: currentEventId }),
+    });
+    const j = await r.json();
+    if (r.ok) {
+      hideBanner();
+      log('sent accept click', 'ok');
+    } else {
+      hideBanner();
+      log('accept rejected: ' + (j.error || r.status), 'err');
+    }
+  } catch (e) {
+    log('accept error: ' + e.message, 'err');
+    $('acceptBtn').disabled = false;
+  }
+}
+
+async function disconnect() {
+  if (!currentEventId) return;
+  try {
+    await fetch('/api/ack', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_id: currentEventId }),
+    });
+  } catch (e) {}
+  hideBanner();
+  log('alert acked');
+}
+
+document.addEventListener('pointerdown', armAudio, { passive: true });
+
+$('enrollBtn').addEventListener('click', enroll);
+$('acceptBtn').addEventListener('click', accept);
+$('disarm').addEventListener('click', disconnect);
+$('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') enroll(); });
+
+(async function init() {
+  if (token) {
+    try {
+      const r = await fetch('/api/status', { headers: authHeaders() });
+      if (r.ok) { showApp(); return; }
+    } catch (e) {}
+    localStorage.removeItem(TOKEN_KEY);
+  }
+  showEnroll();
+})();
+</script>
+</body>
+</html>

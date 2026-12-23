@@ -1,0 +1,4 @@
+/target/
+/*.log
+pairing_qr.txt
+.DS_Store
