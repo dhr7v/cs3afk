@@ -67,6 +67,13 @@ impl GdiBackend {
 }
 
 #[cfg(windows)]
+impl Default for GdiBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
 impl Backend for GdiBackend {
     fn capture(&self) -> Option<Frame> {
         // SAFETY: the capture path is isolated to this backend and all Win32
